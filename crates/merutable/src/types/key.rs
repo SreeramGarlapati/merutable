@@ -217,9 +217,25 @@ fn encode_field(val: &FieldValue, col_type: &ColumnType, buf: &mut Vec<u8>) -> R
             buf.extend_from_slice(&((*v as u64) ^ 0x8000_0000_0000_0000_u64).to_be_bytes());
         }
         (FieldValue::Float(v), ColumnType::Float) => {
+            if v.is_nan() {
+                return Err(MeruError::InvalidArgument(
+                    "NaN is not allowed in primary key columns (Float): \
+                     IEEE 754 NaN has multiple bit representations, \
+                     producing non-deterministic key encoding"
+                        .into(),
+                ));
+            }
             buf.extend_from_slice(&order_preserving_f32(*v));
         }
         (FieldValue::Double(v), ColumnType::Double) => {
+            if v.is_nan() {
+                return Err(MeruError::InvalidArgument(
+                    "NaN is not allowed in primary key columns (Double): \
+                     IEEE 754 NaN has multiple bit representations, \
+                     producing non-deterministic key encoding"
+                        .into(),
+                ));
+            }
             buf.extend_from_slice(&order_preserving_f64(*v));
         }
         (FieldValue::Bytes(b), ColumnType::FixedLenByteArray(n)) => {
@@ -750,5 +766,65 @@ mod tests {
         let k = InternalKey::encode(&pk, SEQNUM_MAX, OpType::Put, &s).unwrap();
         let d = InternalKey::decode(k.as_bytes(), &s).unwrap();
         assert_eq!(d.seq, SEQNUM_MAX);
+    }
+
+    fn float_schema() -> TableSchema {
+        TableSchema {
+            table_name: "t".into(),
+            columns: vec![ColumnDef {
+                name: "fk".into(),
+                col_type: ColumnType::Float,
+                nullable: false,
+                ..Default::default()
+            }],
+            primary_key: vec![0],
+            ..Default::default()
+        }
+    }
+
+    fn double_schema() -> TableSchema {
+        TableSchema {
+            table_name: "t".into(),
+            columns: vec![ColumnDef {
+                name: "dk".into(),
+                col_type: ColumnType::Double,
+                nullable: false,
+                ..Default::default()
+            }],
+            primary_key: vec![0],
+            ..Default::default()
+        }
+    }
+
+    /// NaN values in PK columns must be rejected — IEEE 754 NaN has
+    /// multiple bit patterns, producing non-deterministic key encodings
+    /// that violate the total-order invariant.
+    #[test]
+    fn nan_float_pk_rejected() {
+        let s = float_schema();
+        let err = InternalKey::encode(&[FieldValue::Float(f32::NAN)], SeqNum(1), OpType::Put, &s);
+        assert!(err.is_err(), "NaN float PK must be rejected");
+        let msg = format!("{}", err.unwrap_err());
+        assert!(msg.contains("NaN"), "error must mention NaN: {msg}");
+    }
+
+    #[test]
+    fn nan_double_pk_rejected() {
+        let s = double_schema();
+        let err = InternalKey::encode(&[FieldValue::Double(f64::NAN)], SeqNum(1), OpType::Put, &s);
+        assert!(err.is_err(), "NaN double PK must be rejected");
+    }
+
+    /// Non-NaN floats (including infinities and negative zero) must
+    /// encode without error — only NaN is banned.
+    #[test]
+    fn non_nan_floats_encode_fine() {
+        let s = float_schema();
+        for v in [0.0f32, -0.0, f32::INFINITY, f32::NEG_INFINITY, 1.5, -1.5] {
+            assert!(
+                InternalKey::encode(&[FieldValue::Float(v)], SeqNum(1), OpType::Put, &s).is_ok(),
+                "encoding {v} should succeed"
+            );
+        }
     }
 }
