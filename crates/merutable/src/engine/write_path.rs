@@ -145,14 +145,10 @@ pub async fn apply_batch(engine: &Arc<MeruEngine>, batch: MutationBatch) -> Resu
             user_keys.push(user_key_bytes.clone());
         }
         let value_bytes = match mutation.op_type {
-            OpType::Put => mutation
-                .row
-                .as_ref()
-                .map(|r| {
-                    let encoded = codec::encode_row(r).unwrap_or_default();
-                    Bytes::from(encoded)
-                })
-                .unwrap_or_default(),
+            OpType::Put => match mutation.row.as_ref() {
+                Some(r) => Bytes::from(codec::encode_row(r)?),
+                None => Bytes::new(),
+            },
             // Issue #33 fix: capture the delete pre-image at write
             // time instead of reconstructing post-hoc via
             // point_lookup_at(seq-1). The reconstruction approach
@@ -179,7 +175,7 @@ pub async fn apply_batch(engine: &Arc<MeruEngine>, batch: MutationBatch) -> Resu
                 let pre_image =
                     crate::engine::read_path::point_lookup(engine, &mutation.pk_values)?;
                 match pre_image {
-                    Some(row) => Bytes::from(codec::encode_row(&row).unwrap_or_default()),
+                    Some(row) => Bytes::from(codec::encode_row(&row)?),
                     None => Bytes::new(),
                 }
             }
@@ -272,7 +268,9 @@ pub async fn apply_batch(engine: &Arc<MeruEngine>, batch: MutationBatch) -> Resu
         }
     }
 
-    Ok(base_seq)
+    // Return the last seq in the batch (inclusive), not the base.
+    // Consistent with put() which returns the single allocated seq.
+    Ok(SeqNum(base_seq.0 + batch_len - 1))
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -428,13 +426,14 @@ mod tests {
                 ]),
             );
         }
-        let base_seq = apply_batch(&engine, batch).await.unwrap();
-        // Issue #8: visible_seq is the highest visible seq (inclusive).
-        // The first NEW seq = visible_seq + 1.
+        let last_seq = apply_batch(&engine, batch).await.unwrap();
+        // apply_batch now returns the LAST seq in the batch (inclusive),
+        // consistent with put() which returns the single allocated seq.
+        // A 4-record batch starting at (seq_before+1) has last = seq_before+4.
         assert_eq!(
-            base_seq.0,
-            seq_before + 1,
-            "batch's first seq must be one greater than the pre-batch visible frontier"
+            last_seq.0,
+            seq_before + 4,
+            "batch's last seq must equal seq_before + batch_size"
         );
 
         // After a 4-record batch, global_seq MUST have advanced by 4.
@@ -445,8 +444,8 @@ mod tests {
             "4-record batch must advance global_seq by 4, not 1; before={seq_before} after={seq_after}"
         );
 
-        // And the next single put MUST get a seq strictly greater than the
-        // tail of the batch (base_seq + 3).
+        // And the next single put MUST get a seq strictly greater than
+        // the last seq of the batch.
         let s5 = engine
             .put(
                 vec![FieldValue::Int64(5)],
@@ -458,9 +457,9 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            s5.0 > base_seq.0 + 3,
-            "single put after 4-record batch must have seq > base+3: base={} s5={}",
-            base_seq.0,
+            s5.0 > last_seq.0,
+            "single put after batch must have seq > batch_last: last={} s5={}",
+            last_seq.0,
             s5.0
         );
     }
